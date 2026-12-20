@@ -1,0 +1,547 @@
+---
+title: "MANS - Trabalho de Grupo: Aves de Prince Edward Island"
+author: ""
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5,
+                      fig.path = "figuras/", dev = "png", dpi = 200)
+set.seed(123)
+```
+
+## Bibliotecas
+
+```{r}
+library(tidyverse)
+library(psych)
+library(corrplot)
+library(cluster)
+library(mclust)
+library(fpc)
+```
+
+# Etapa I - Compreensão e preparação dos dados
+
+## Leitura dos dados
+
+Contagens de aves por espécie no Breeding Bird Survey de Prince Edward Island, entre 1966 e 2025.
+
+```{r}
+aves <- read.csv("aves_prince_edward_island.csv", check.names = FALSE)
+dim(aves)
+
+colSums(is.na(aves[, -1]))
+```
+
+## Limpeza
+
+Retiramos 2020 (sem censo) e as linhas de aves não identificadas. Os restantes valores em falta passam a 0.
+
+```{r}
+aves <- aves %>%
+  select(-`2020`) %>%
+  filter(!str_detect(species, "^unid\\."))
+
+aves$species <- str_trim(str_remove(aves$species, "^\\(.*\\)"))
+stopifnot(!any(duplicated(aves$species)))
+
+contagens_na <- as.matrix(aves[, -1])
+rownames(contagens_na) <- aves$species
+contagens <- contagens_na
+contagens[is.na(contagens)] <- 0
+
+anos <- as.numeric(colnames(contagens))
+n_anos <- length(anos)
+primeiros10 <- 1:10
+ultimos10 <- (n_anos - 9):n_anos
+ano_ref <- max(anos)
+```
+
+```{r fig1-total-ano, fig.height = 4}
+tot_ano <- colSums(contagens)
+plot(anos, tot_ano, type = "b", pch = 16, cex = 0.6, las = 1,
+     xlab = "Ano", ylab = "Aves contadas (todas as espécies)")
+abline(lm(tot_ano ~ anos), lty = 2)
+
+sum(tot_ano[primeiros10])
+sum(tot_ano[ultimos10])
+```
+
+## Construção das variáveis
+
+Para cada espécie calculamos as variáveis pedidas no enunciado e três variáveis extra: tendência anual, razão entre os últimos e os primeiros 10 anos e coeficiente de variação.
+
+```{r}
+calc_variaveis <- function(x) {
+  x <- unname(x)
+  com_aves <- which(x > 0)
+  primeiro <- min(com_aves)
+  ultimo <- max(com_aves)
+  pico <- which.max(x)
+  # intervalos em anos de censo (2019 -> 2021 conta como 1)
+  intervalos <- diff(com_aves)
+  if (length(intervalos) == 0) intervalos <- NA
+
+  c(total = sum(x),
+    total_prim10 = sum(x[primeiros10]),
+    total_ult10 = sum(x[ultimos10]),
+    media = mean(x),
+    pico = max(x),
+    variancia = var(x),
+    n_primeiro_ano = x[primeiro],
+    n_ultimo_ano = x[ultimo],
+    anos_desde_primeiro = ano_ref - anos[primeiro],
+    anos_desde_ultimo = ano_ref - anos[ultimo],
+    anos_desde_pico = ano_ref - anos[pico],
+    anos_com_aves = length(com_aves),
+    prop_anos = mean(x > 0),
+    prop_anos_prim10 = mean(x[primeiros10] > 0),
+    prop_anos_ult10 = mean(x[ultimos10] > 0),
+    intervalo_medio = mean(intervalos),
+    intervalo_max = max(intervalos),
+    tendencia = 100 * (exp(unname(coef(lm(log1p(x) ~ anos))[2])) - 1),
+    log_razao_ult_prim = log((sum(x[ultimos10]) + 1) / (sum(x[primeiros10]) + 1)),
+    cv = sd(x) / mean(x))
+}
+
+bd_todas <- as.data.frame(t(apply(contagens, 1, calc_variaveis)))
+bd_todas <- bd_todas %>% rownames_to_column("especie")
+summary(bd_todas)
+```
+
+## Espécies ocasionais
+
+```{r}
+table(bd_todas$anos_com_aves < 3)
+raras <- bd_todas %>% filter(anos_com_aves < 3)
+raras$especie
+bd <- bd_todas %>% filter(anos_com_aves >= 3)
+nrow(bd)
+```
+
+## Enriquecimento: variáveis de perfil
+
+Estas variáveis não entram na PCA nem no clustering; servem só para caracterizar os clusters.
+
+```{r}
+grupos <- list(
+  "Parulídeos" = c("Yellow-rumped Warbler", "American Redstart", "Bay-breasted Warbler",
+                   "Black-and-white Warbler", "Black-throated Blue Warbler",
+                   "Black-throated Green Warbler", "Blackburnian Warbler", "Blackpoll Warbler",
+                   "Canada Warbler", "Cape May Warbler", "Chestnut-sided Warbler",
+                   "Common Yellowthroat", "Magnolia Warbler", "Mourning Warbler",
+                   "Nashville Warbler", "Northern Parula", "Northern Waterthrush", "Ovenbird",
+                   "Palm Warbler", "Tennessee Warbler", "Yellow Warbler", "Wilson's Warbler"),
+  "Insetívoros aéreos" = c("Alder Flycatcher", "Bank Swallow", "Barn Swallow", "Cliff Swallow",
+                           "Tree Swallow", "Eastern Kingbird", "Eastern Phoebe",
+                           "Eastern Wood-Pewee", "Least Flycatcher", "Olive-sided Flycatcher",
+                           "Willow Flycatcher", "Yellow-bellied Flycatcher", "Common Nighthawk"),
+  "Pardais e fringilídeos" = c("Dark-eyed Junco", "Chipping Sparrow", "Lincoln's Sparrow",
+                               "Nelson's Sparrow", "Savannah Sparrow", "Song Sparrow",
+                               "Swamp Sparrow", "Vesper Sparrow", "White-throated Sparrow",
+                               "American Goldfinch", "Evening Grosbeak", "Pine Grosbeak",
+                               "Pine Siskin", "Purple Finch", "Red Crossbill",
+                               "White-winged Crossbill", "Rose-breasted Grosbeak",
+                               "Scarlet Tanager"),
+  "Icterídeos" = c("Baltimore Oriole", "Bobolink", "Brown-headed Cowbird", "Common Grackle",
+                   "Red-winged Blackbird", "Rusty Blackbird"),
+  "Outros passeriformes" = c("American Crow", "Common Raven", "Blue Jay", "Canada Jay",
+                             "American Robin", "Hermit Thrush", "Swainson's Thrush", "Veery",
+                             "Gray Catbird", "Northern Mockingbird", "Cedar Waxwing",
+                             "Black-capped Chickadee", "Boreal Chickadee", "Brown Creeper",
+                             "Red-breasted Nuthatch", "Winter Wren", "Golden-crowned Kinglet",
+                             "Ruby-crowned Kinglet", "Blue-headed Vireo", "Philadelphia Vireo",
+                             "Red-eyed Vireo", "Horned Lark"),
+  "Aquáticas e marinhas" = c("American Bittern", "American Black Duck", "American Coot",
+                             "American Wigeon", "Blue-winged Teal", "Canada Goose",
+                             "Common Eider", "Common Loon", "Common Tern",
+                             "Double-crested Cormorant", "Gadwall", "Great Black-backed Gull",
+                             "Great Blue Heron", "Black-crowned Night Heron", "Green-winged Teal",
+                             "Herring Gull", "Mallard", "Northern Gannet", "Northern Pintail",
+                             "Northern Shoveler", "Pied-billed Grebe", "Red-breasted Merganser",
+                             "Ring-billed Gull", "Ring-necked Duck", "Sora", "Surf Scoter",
+                             "Wood Duck", "Belted Kingfisher"),
+  "Limícolas" = c("American Woodcock", "Greater Yellowlegs", "Lesser Yellowlegs", "Killdeer",
+                  "Spotted Sandpiper", "Upland Sandpiper", "Willet", "Wilson's Snipe"),
+  "Rapinas" = c("American Goshawk", "American Kestrel", "Bald Eagle", "Barred Owl",
+                "Great Horned Owl", "Merlin", "Northern Harrier", "Northern Saw-whet Owl",
+                "Osprey", "Red-tailed Hawk", "Sharp-shinned Hawk"),
+  "Outras terrestres" = c("Northern Flicker", "Downy Woodpecker", "Hairy Woodpecker",
+                          "Yellow-bellied Sapsucker", "Black-billed Cuckoo", "Mourning Dove",
+                          "Rock Pigeon", "Ruby-throated Hummingbird", "Ruffed Grouse",
+                          "Ring-necked Pheasant", "Gray Partridge", "Wild Turkey",
+                          "European Starling", "House Sparrow")
+)
+grupo_df <- stack(grupos)
+names(grupo_df) <- c("especie", "grupo")
+bd <- left_join(bd, grupo_df, by = "especie")
+bd$grupo <- as.factor(bd$grupo)
+stopifnot(!any(is.na(bd$grupo)))
+
+introduzidas <- c("European Starling", "House Sparrow", "Rock Pigeon",
+                  "Ring-necked Pheasant", "Gray Partridge")
+bd$introduzida <- as.factor(ifelse(bd$especie %in% introduzidas, "Sim", "Não"))
+
+table(bd$grupo)
+```
+
+## Exploração
+
+```{r}
+hist(bd$total, breaks = 30, main = "Total de avistamentos por espécie")
+hist(log1p(bd$total), breaks = 30, main = "log(1 + total)")
+
+var_contagem <- c("total", "total_prim10", "total_ult10", "media", "pico",
+                  "variancia", "n_primeiro_ano", "n_ultimo_ano")
+bd_log <- bd %>% mutate(across(all_of(var_contagem), log1p))
+
+ativas <- c("media", "total_prim10", "total_ult10", "pico", "variancia",
+            "n_primeiro_ano", "n_ultimo_ano", "anos_desde_primeiro", "anos_desde_ultimo",
+            "anos_desde_pico", "prop_anos", "prop_anos_prim10", "prop_anos_ult10",
+            "intervalo_medio", "intervalo_max", "tendencia", "cv")
+# total e log_razao_ult_prim ficam fora: são combinações de outras variáveis
+```
+
+## Correlações
+
+```{r fig2-correlacoes, fig.width = 7, fig.height = 7}
+correlation <- cor(bd_log[, ativas])
+round(correlation, 2)
+corrplot(correlation, tl.cex = 0.7)
+```
+
+# Etapa II - Análise em Componentes Principais
+
+## Adequação dos dados
+
+```{r}
+cortest.bartlett(correlation, n = nrow(bd_log))
+KMO(correlation)
+```
+
+## Número de componentes
+
+```{r fig3-scree, fig.height = 4}
+bdZ <- scale(bd_log[, ativas])
+pc_todas <- principal(bdZ, nfactors = length(ativas), rotate = "none", scores = TRUE)
+
+round(pc_todas$values, 3)
+
+round(cumsum(pc_todas$values) / length(ativas), 3)
+
+plot(pc_todas$values, type = "b", pch = 16, las = 1, xlab = "Componente", ylab = "Valor próprio")
+abline(h = 1, lty = 2)
+```
+
+Análise paralela: compara os valores próprios com os de dados aleatórios com a mesma dimensão.
+
+```{r figB1-analise-paralela, fig.height = 4.5}
+# um só núcleo, para o set.seed controlar as simulações e os resultados serem sempre iguais
+options(mc.cores = 1)
+set.seed(123)
+paralela <- fa.parallel(bdZ, fa = "pc", n.iter = 100, main = "")
+round(data.frame(observados = paralela$pc.values[1:6], simulados = paralela$pc.sim[1:6]), 2)
+```
+
+## Loadings e rotação
+
+```{r}
+pc4 <- principal(bdZ, nfactors = 4, rotate = "none")
+pc4$loadings
+
+pc4r <- principal(bdZ, nfactors = 4, rotate = "varimax", scores = TRUE)
+print(pc4r$loadings, cutoff = 0.5, sort = TRUE)
+
+round(pc4r$communality, 2)
+```
+
+## Interpretação
+
+Componentes rodadas (varimax):
+
+- **RC1 - Abundância:** média, pico, variância, totais e contagens no primeiro e último ano.
+- **RC4 - Persistência:** vista desde o início do censo, ainda vista hoje, muitos anos com avistamentos e contagens estáveis (cv baixo).
+- **RC2 - Declínio:** pico há muitos anos, tendência negativa, pouco vista nos últimos 10 anos.
+- **RC3 - Regularidade:** intervalos médio e máximo entre avistamentos curtos (loadings negativos).
+
+```{r}
+scores <- as.data.frame(pc4r$scores)
+bd$abundancia <- scores$RC1
+bd$persistencia <- scores$RC4
+bd$declinio <- scores$RC2
+bd$regularidade <- scores$RC3
+
+pcs <- c("abundancia", "persistencia", "declinio", "regularidade")
+```
+
+# Etapa III - Clustering
+
+## Clustering hierárquico (Ward)
+
+```{r, fig.height = 7}
+pc_dist <- dist(bd[, pcs])
+
+hc_ward <- hclust(pc_dist, method = "ward.D2")
+plot(hc_ward, labels = bd$especie, cex = 0.5, hang = -1)
+```
+
+### Escolha do número de clusters
+
+```{r fig4-escolha-k, fig.width = 9, fig.height = 3.6}
+ks <- 2:10
+wss <- c()
+sil <- c()
+for (k in ks) {
+  g <- cutree(hc_ward, k = k)
+  centros <- aggregate(bd[, pcs], list(g), mean)[g, -1]
+  wss <- c(wss, sum((bd[, pcs] - centros)^2))
+  sil <- c(sil, mean(silhouette(g, pc_dist)[, 3]))
+}
+round(data.frame(k = ks, wss, sil), 3)
+
+par(mfrow = c(1, 2))
+plot(ks, wss, type = "b", pch = 16, las = 1, xlab = "Número de clusters (k)", ylab = "Soma dos quadrados intra")
+points(6, wss[ks == 6], cex = 2.2)
+plot(ks, sil, type = "b", pch = 16, las = 1, xlab = "Número de clusters (k)", ylab = "Silhueta média")
+points(6, sil[ks == 6], cex = 2.2)
+par(mfrow = c(1, 1))
+
+k <- 6
+grupos_hc <- cutree(hc_ward, k = k)
+table(grupos_hc)
+```
+
+```{r fig5-dendrograma, fig.height = 4.5}
+{
+  plot(hc_ward, labels = FALSE, hang = -1, main = "", sub = "", xlab = "", ylab = "Altura (Ward)", las = 1)
+  rect.hclust(hc_ward, k = k, border = "black")
+}
+```
+
+```{r}
+plot(silhouette(grupos_hc, pc_dist), main = "Silhueta - Ward")
+```
+
+### Comparação com o método complete
+
+```{r}
+hc_complete <- hclust(pc_dist, method = "complete")
+grupos_complete <- cutree(hc_complete, k = k)
+table(grupos_hc, grupos_complete)
+adjustedRandIndex(grupos_hc, grupos_complete)
+mean(silhouette(grupos_complete, pc_dist)[, 3])
+```
+
+## K-means
+
+Usamos os centróides do Ward como ponto de partida do k-means.
+
+```{r}
+# centróides iniciais = centróides do Ward
+centros_hc <- aggregate(bd[, pcs], list(grupos_hc), mean)[, -1]
+km <- kmeans(bd[, pcs], centers = centros_hc)
+table(km$cluster)
+
+set.seed(123)
+km_rand <- kmeans(bd[, pcs], centers = k, nstart = 100)
+km$tot.withinss
+km_rand$tot.withinss
+
+mean(silhouette(grupos_hc, pc_dist)[, 3])
+mean(silhouette(km$cluster, pc_dist)[, 3])
+```
+
+```{r figD1-silhueta-kmeans, fig.width = 7, fig.height = 5.5}
+sil_km <- silhouette(km$cluster, pc_dist)
+plot(sil_km, main = "", col = "gray40", border = NA)
+bd$especie[sil_km[, 3] < 0]
+```
+
+## Comparação entre algoritmos
+
+```{r}
+table(grupos_hc, km$cluster)
+adjustedRandIndex(grupos_hc, km$cluster)
+
+bd$cluster <- km$cluster
+```
+
+## Perfil dos clusters
+
+```{r}
+bd %>% group_by(cluster) %>%
+  summarise(n = n(), across(all_of(pcs), mean)) %>%
+  mutate(across(where(is.double), ~ round(.x, 2)))
+
+bd %>% group_by(cluster) %>%
+  summarise(media = median(media), prop_anos = median(prop_anos),
+            tendencia = median(tendencia), prim10 = median(total_prim10),
+            ult10 = median(total_ult10), anos_desde_primeiro = median(anos_desde_primeiro),
+            anos_desde_ultimo = median(anos_desde_ultimo), intervalo_max = median(intervalo_max))
+
+table(bd$grupo, bd$cluster)
+round(prop.table(table(bd$grupo, bd$cluster), 2), 2)
+table(bd$introduzida, bd$cluster)
+
+split(bd$especie, bd$cluster)
+```
+
+## Nomes dos clusters
+
+1. **Em expansão:** tendência positiva, pico recente, presentes quase todos os anos (Red-eyed Vireo, Blue Jay, parulídeos).
+2. **Pouco comuns em declínio:** pouco abundantes, vistas em cerca de metade dos anos, ligeiro declínio (Barn Swallow, papa-moscas).
+3. **Abundantes em declínio:** as mais abundantes, mas com pico antigo e tendência negativa (Common Grackle, House Sparrow, Bobolink).
+4. **Esporádicas:** intervalos muito longos entre avistamentos (Canada Jay, Wood Duck).
+5. **Sem registos recentes:** registadas no início do censo e sem registos desde então (Cliff Swallow, Vesper Sparrow).
+6. **Recém-registadas:** primeiro registo recente e ainda registadas (Bald Eagle, Mallard, Canada Goose).
+
+Os nomes descrevem o que foi registado no censo (contagens), não necessariamente a evolução real das populações.
+
+```{r}
+nomes <- c("1" = "Em expansão", "2" = "Pouco comuns em declínio", "3" = "Abundantes em declínio",
+           "4" = "Esporádicas", "5" = "Sem registos recentes", "6" = "Recém-registadas")
+bd$nome_cluster <- nomes[as.character(bd$cluster)]
+```
+
+```{r fig6-planos, fig.width = 10, fig.height = 5}
+ordem <- c("Em expansão", "Abundantes em declínio", "Pouco comuns em declínio",
+           "Recém-registadas", "Sem registos recentes", "Esporádicas")
+f <- factor(bd$nome_cluster, levels = ordem)
+simbolos <- c(16, 17, 1, 15, 4, 2)
+destaque <- function(x, y, nomes, pos = 4) {
+  i <- match(nomes, bd$especie)
+  text(x[i], y[i], nomes, pos = pos, cex = 0.6)
+}
+
+par(mfrow = c(1, 2), oma = c(2, 0, 0, 0))
+plot(bd$abundancia, bd$declinio, pch = simbolos[f], las = 1, xlab = "Abundância", ylab = "Declínio")
+abline(h = 0, v = 0, lty = 3)
+destaque(bd$abundancia, bd$declinio, c("House Sparrow", "Common Grackle", "Red-eyed Vireo"))
+destaque(bd$abundancia, bd$declinio, "Canada Goose", pos = 1)
+plot(bd$persistencia, bd$regularidade, pch = simbolos[f], las = 1, xlab = "Persistência", ylab = "Regularidade")
+abline(h = 0, v = 0, lty = 3)
+destaque(bd$persistencia, bd$regularidade, c("Bald Eagle", "Canada Jay"))
+destaque(bd$persistencia, bd$regularidade, "Cliff Swallow", pos = 1)
+par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)
+plot(0, 0, type = "n", axes = FALSE)
+legend("bottom", legend = ordem, pch = simbolos, ncol = 6, bty = "n", cex = 0.62, xpd = TRUE)
+```
+
+```{r fig7-perfil, fig.width = 9, fig.height = 5}
+perfil <- bd %>% group_by(nome_cluster) %>% summarise(across(all_of(pcs), mean))
+m <- t(as.matrix(perfil[match(ordem, perfil$nome_cluster), pcs]))
+colnames(m) <- str_wrap(ordem, 14)
+rownames(m) <- c("Abundância", "Persistência", "Declínio", "Regularidade")
+
+par(mar = c(5, 4.5, 1, 1))
+barplot(m, beside = TRUE, col = gray(c(0.15, 0.45, 0.7, 0.92)), las = 1, cex.names = 0.75,
+        ylab = "Score médio", ylim = c(-3.2, 2.2), legend.text = TRUE,
+        args.legend = list(x = "bottomleft", bty = "n", cex = 0.75, ncol = 2))
+abline(h = 0)
+```
+
+```{r fig8-trajetorias, fig.width = 10, fig.height = 7}
+exemplos <- list("Em expansão" = c("Red-eyed Vireo", "Blue Jay"),
+                 "Abundantes em declínio" = c("Common Grackle", "House Sparrow"),
+                 "Pouco comuns em declínio" = c("Barn Swallow", "Wilson's Snipe"),
+                 "Recém-registadas" = c("Bald Eagle", "Mallard"),
+                 "Sem registos recentes" = c("Horned Lark", "Vesper Sparrow"),
+                 "Esporádicas" = c("Canada Jay", "Wood Duck"))
+
+par(mfrow = c(2, 3), mar = c(3, 3.5, 2, 0.5), mgp = c(2, 0.6, 0))
+for (n in names(exemplos)) {
+  a <- contagens[exemplos[[n]][1], ]
+  b <- contagens[exemplos[[n]][2], ]
+  plot(anos, a, type = "l", ylim = c(0, 1.15 * max(a, b)), las = 1, xlab = "", ylab = "Aves contadas",
+       main = n, font.main = 1, cex.main = 0.95)
+  lines(anos, b, lty = 2)
+  legend("top", exemplos[[n]], lty = 1:2, bty = "n", horiz = TRUE, cex = 0.75)
+}
+```
+
+# Robustez dos resultados
+
+## Estabilidade dos clusters (bootstrap)
+
+O `clusterboot` repete o k-means em 200 amostras bootstrap e mede, para cada cluster, a semelhança de Jaccard com o cluster mais parecido. Valores acima de 0.75 indicam um cluster estável.
+
+```{r}
+boot <- clusterboot(bd[, pcs], B = 200, clustermethod = kmeansCBI, krange = 6,
+                    runs = 20, seed = 123, count = FALSE)
+table(boot$result$partition, bd$nome_cluster)
+round(boot$bootmean, 2)
+```
+
+## Análise de sensibilidade
+
+Refazemos a análise toda (log, PCA com 4 componentes, Ward e k-means) com outras escolhas e medimos a concordância com a solução final (índice de Rand ajustado).
+
+```{r}
+analise <- function(dados) {
+  dados_log <- dados %>% mutate(across(all_of(var_contagem), log1p))
+  pc <- principal(scale(dados_log[, ativas]), nfactors = 4, rotate = "varimax", scores = TRUE)
+  g <- cutree(hclust(dist(pc$scores), method = "ward.D2"), k = 6)
+  km <- kmeans(pc$scores, centers = aggregate(pc$scores, list(g), mean)[, -1])
+  data.frame(especie = dados$especie, cluster = km$cluster)
+}
+
+comparar <- function(nova) {
+  comuns <- intersect(bd$especie, nova$especie)
+  adjustedRandIndex(bd$cluster[match(comuns, bd$especie)], nova$cluster[match(comuns, nova$especie)])
+}
+
+calc_variaveis_na <- function(x) {
+  v <- calc_variaveis(ifelse(is.na(x), 0, x))
+  com_dados <- which(!is.na(x))
+  com_aves <- which(x > 0)
+  v["prop_anos"] <- mean(x[com_dados] > 0)
+  v["prop_anos_prim10"] <- mean(x[intersect(primeiros10, com_dados)] > 0)
+  v["prop_anos_ult10"] <- mean(x[intersect(ultimos10, com_dados)] > 0)
+  intervalos <- diff(match(com_aves, com_dados))
+  if (length(intervalos) == 0) intervalos <- NA
+  v["intervalo_medio"] <- mean(intervalos)
+  v["intervalo_max"] <- max(intervalos)
+  v
+}
+```
+
+Valores em falta tratados como anos sem dados, em vez de 0:
+
+```{r}
+bd_na <- as.data.frame(t(apply(contagens_na, 1, calc_variaveis_na))) %>%
+  rownames_to_column("especie") %>%
+  filter(anos_com_aves >= 3)
+sum(rowSums(is.na(contagens_na[bd$especie, ])) > 0)
+comparar(analise(bd_na))
+```
+
+Limite das espécies ocasionais em 2 e em 5 anos, em vez de 3:
+
+```{r}
+bd_lim2 <- bd_todas %>% filter(anos_com_aves >= 2)
+bd_lim5 <- bd_todas %>% filter(anos_com_aves >= 5)
+c(nrow(bd_lim2), nrow(bd_lim5))
+comparar(analise(bd_lim2))
+comparar(analise(bd_lim5))
+```
+
+# Base de dados final
+
+```{r}
+raras$grupo <- grupo_df$grupo[match(raras$especie, grupo_df$especie)]
+raras$introduzida <- ifelse(raras$especie %in% introduzidas, "Sim", "Não")
+raras$nome_cluster <- "Ocasionais (fora da análise)"
+
+final <- bind_rows(bd, raras)
+stopifnot(!any(is.na(final$grupo)), nrow(final) == 142)
+write.csv(final, "aves_base_final.csv", row.names = FALSE, fileEncoding = "UTF-8")
+```
+
+```{r}
+sessionInfo()
+```
